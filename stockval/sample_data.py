@@ -66,7 +66,10 @@ def generate_ohlcv(
 
 def write_samples(tickers: dict[str, float] | None = None, days: int = 365) -> list[str]:
     """Write one CSV per ticker into DATA_DIR; return the file paths."""
-    tickers = tickers or {"AAPL": 180.0, "MSFT": 400.0, "TSLA": 250.0}
+    tickers = tickers or {
+        "AAPL": 180.0, "MSFT": 400.0, "TSLA": 250.0, "NVDA": 120.0,
+        "AMD": 140.0, "GOOG": 150.0, "AMZN": 175.0, "META": 480.0,
+    }
     os.makedirs(DATA_DIR, exist_ok=True)
     paths = []
     for ticker, price in tickers.items():

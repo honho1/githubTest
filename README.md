@@ -65,15 +65,37 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# Generate offline sample data (AAPL, MSFT, TSLA)
+# Generate offline sample data (8 sample tickers)
 python -m stockval.sample_data
 
-# Launch the dashboard
+# Launch the dashboard (Home = single ticker, "Multi-Ticker Scan" page = screener)
 streamlit run app.py
 ```
 
 Pick **Local CSV (offline)** in the sidebar to run without network access,
 or **Live (yfinance)** where Yahoo is reachable.
+
+## Multi-ticker screener
+
+Rank a whole watchlist by the composite signal — from the **Multi-Ticker
+Scan** page in the dashboard, or the CLI:
+
+```bash
+python -m scripts.scan AAPL MSFT NVDA TSLA      # explicit tickers
+python -m scripts.scan                          # CSV: scan all local tickers
+python -m scripts.scan --source yfinance --only BUY NVDA AMD
+```
+
+Or in code (accepts a source name or a DataSource instance):
+
+```python
+from stockval.screener import scan, top_signals
+df = scan(["AAPL", "MSFT", "NVDA"], source="csv")  # ranked DataFrame, best first
+buys = top_signals(df, "BUY")
+```
+
+A bad symbol never sinks the scan — failures become an `ERROR` row sorted to
+the bottom.
 
 ## Use it as a library
 
@@ -95,15 +117,19 @@ print(result.signal, result.score, result.reasons)
 ## Project layout
 
 ```
-app.py                     Streamlit dashboard
+app.py                     Streamlit dashboard (single-ticker home)
+pages/
+  1_Multi_Ticker_Scan.py   Dashboard screener page (ranked watchlist)
 stockval/
   datasource.py            Pluggable data layer (yfinance, stooq, alphavantage, tiingo, CSV)
   indicators.py            Momentum: RSI, Stochastic oscillator
   trend.py                 Trend: SMA, EMA, MACD, golden/death cross
   valuation.py             Composite score -> BUY/HOLD/SELL
+  screener.py              Multi-ticker scan + ranking
   sample_data.py           Synthetic OHLCV generator for offline use
 scripts/
   live_check.py            Connectivity + live-fetch preflight
+  scan.py                  CLI multi-ticker screener
 data/                      Generated sample CSVs (gitignored; regenerate anytime)
 tests/                     pytest suite
 ```

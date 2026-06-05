@@ -19,6 +19,7 @@ from stockval.datasource import (
 )
 from stockval.indicators import add_indicators, rsi, stochastic
 from stockval.sample_data import generate_ohlcv
+from stockval.screener import scan
 from stockval.trend import add_trend, ema, ma_cross, macd, sma
 from stockval.valuation import evaluate
 
@@ -131,6 +132,28 @@ def test_get_source_registry():
     assert isinstance(get_source("csv"), CSVSource)
     with pytest.raises(ValueError):
         get_source("bogus")
+
+
+# ---- Screener ---------------------------------------------------------------
+
+def test_scan_ranks_and_handles_errors(tmp_path):
+    # Build an isolated CSV data dir (no pollution of the repo's data/).
+    from stockval.datasource import CSVSource
+
+    for tkr, price in {"AAA": 100.0, "BBB": 50.0}.items():
+        generate_ohlcv(tkr, days=260, start_price=price).to_csv(tmp_path / f"{tkr}.csv")
+
+    src = CSVSource(data_dir=str(tmp_path))
+    df = scan(["AAA", "BBB", "ZZZ_MISSING"], source=src)
+    assert list(df.columns) == [
+        "Ticker", "Close", "Score", "Signal",
+        "RSI", "Stochastic", "Trend", "Reasons",
+    ]
+    # Scores are sorted descending, NaN (error row) last.
+    assert df.iloc[-1]["Signal"] == "ERROR"
+    valid = df[df["Signal"] != "ERROR"]["Score"].tolist()
+    assert valid == sorted(valid, reverse=True)
+    assert {"AAA", "BBB", "ZZZ_MISSING"} == set(df["Ticker"])
 
 
 def test_register_custom_source():
