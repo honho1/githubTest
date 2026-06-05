@@ -4,18 +4,37 @@ A Python toolkit + Streamlit dashboard that scores stocks using **momentum
 technical indicators** (RSI and the Stochastic oscillator) and blends them
 into a single **composite BUY / HOLD / SELL signal**.
 
-It uses a **pluggable data layer**, so the same code runs against live Yahoo
-Finance data *or* local CSV files:
+It uses a **pluggable data layer**, so the same code runs against live market
+data *or* local CSV files:
 
-- **Live (`yfinance`)** — works on your machine or any environment whose
-  network policy allowlists `query*.finance.yahoo.com`.
+- **Live** — `yfinance` (Yahoo) with an automatic **Stooq** fallback (no API
+  key). Works on your machine or any environment whose network policy
+  allowlists a finance host.
 - **Local CSV** — works everywhere, including sandboxed environments where
-  Yahoo is blocked. Sample data is generated for you.
+  outbound finance hosts are blocked. Sample data is generated for you.
 
-> Note: in the Claude Code web sandbox, Yahoo Finance is blocked by the
-> network policy (`403: Host not in allowlist`), so use the CSV source there.
-> See https://code.claude.com/docs/en/claude-code-on-the-web for network
-> policy configuration.
+### Live data & network allowlists
+
+Managed/web environments often enforce a strict outbound allowlist. If the
+data host isn't allowlisted you'll see `403: Host not in allowlist` — this is
+the environment's network policy, **not a bug**. To use live data, allowlist
+the relevant host(s) on the environment:
+
+| Source   | Host(s) to allowlist                                   |
+|----------|--------------------------------------------------------|
+| yfinance | `query1.finance.yahoo.com`, `query2.finance.yahoo.com` |
+| stooq    | `stooq.com`                                            |
+
+Verify connectivity at any time:
+
+```bash
+python -m scripts.live_check          # probes + fetches AAPL from each live source
+python -m scripts.live_check MSFT 3mo # custom ticker / period
+```
+
+It exits 0 if at least one live source returns data, else 1. See
+https://code.claude.com/docs/en/claude-code-on-the-web for network policy
+configuration.
 
 ## Quick start
 
@@ -37,11 +56,15 @@ or **Live (yfinance)** where Yahoo is reachable.
 ## Use it as a library
 
 ```python
-from stockval.datasource import get_source
+from stockval.datasource import get_source, get_live_with_fallback
 from stockval.indicators import add_indicators
 from stockval.valuation import evaluate
 
-df = get_source("csv").get_history("AAPL")     # or get_source("yfinance")
+# Offline CSV...
+df = get_source("csv").get_history("AAPL")
+# ...or live, trying Yahoo then Stooq automatically:
+# df, provider = get_live_with_fallback("AAPL", period="6mo")
+
 df = add_indicators(df)
 result = evaluate(df)
 print(result.signal, result.score, result.reasons)
@@ -52,11 +75,13 @@ print(result.signal, result.score, result.reasons)
 ```
 app.py                     Streamlit dashboard
 stockval/
-  datasource.py            Pluggable data layer (yfinance + CSV)
+  datasource.py            Pluggable data layer (yfinance + stooq + CSV)
   indicators.py            RSI, Stochastic oscillator
   valuation.py             Composite score -> BUY/HOLD/SELL
   sample_data.py           Synthetic OHLCV generator for offline use
-data/                      Generated sample CSVs (gitignored content optional)
+scripts/
+  live_check.py            Connectivity + live-fetch preflight
+data/                      Generated sample CSVs (gitignored; regenerate anytime)
 tests/                     pytest suite
 ```
 

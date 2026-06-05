@@ -6,6 +6,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from stockval.datasource import (
+    CSVSource,
+    StooqSource,
+    YFinanceSource,
+    get_source,
+)
 from stockval.indicators import add_indicators, rsi, stochastic
 from stockval.sample_data import generate_ohlcv
 from stockval.valuation import evaluate
@@ -72,3 +78,12 @@ def test_evaluate_oversold_is_bullish():
     val = evaluate(df)
     assert val.score > 0  # oversold momentum reads bullish
     assert val.signal in {"BUY", "HOLD"}
+
+
+def test_get_source_registry():
+    assert isinstance(get_source("yfinance"), YFinanceSource)
+    assert isinstance(get_source("yahoo"), YFinanceSource)
+    assert isinstance(get_source("stooq"), StooqSource)
+    assert isinstance(get_source("csv"), CSVSource)
+    with pytest.raises(ValueError):
+        get_source("bogus")

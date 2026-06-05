@@ -4,19 +4,31 @@ Every source returns a tidy OHLCV DataFrame:
     index: DatetimeIndex (name="Date")
     columns: Open, High, Low, Close, Volume
 
-- YFinanceSource: live data from Yahoo. Works on your machine or any
-  environment whose network policy allowlists query*.finance.yahoo.com.
-- CSVSource: reads data/<TICKER>.csv. Works everywhere, including
-  sandboxed environments where Yahoo is blocked.
+Sources:
+- YFinanceSource: live data from Yahoo (query*.finance.yahoo.com).
+- StooqSource:    live data from Stooq (stooq.com) -- no API key, a handy
+                  fallback when Yahoo is unreachable.
+- CSVSource:      reads data/<TICKER>.csv. Works everywhere, including
+                  sandboxed environments where outbound finance hosts are
+                  blocked by the network policy.
 
-Pick a source via get_source("yfinance" | "csv"), so the rest of the
-app never changes when you swap backends.
+Pick a source via get_source("yfinance" | "stooq" | "csv"), so the rest of
+the app never changes when you swap backends.
+
+NOTE ON SANDBOXES: managed/web environments often enforce a strict outbound
+allowlist. If the host a live source needs isn't allowlisted, you'll get an
+HTTP 403 ("Host not in allowlist"). That's surfaced here as a
+DataSourceUnavailable with a clear, actionable message -- it is NOT a bug in
+this code. Allowlist the host on the environment, or use CSVSource offline.
+See https://code.claude.com/docs/en/claude-code-on-the-web
 """
 
 from __future__ import annotations
 
 import os
 from abc import ABC, abstractmethod
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 import pandas as pd
 
@@ -24,6 +36,21 @@ OHLCV_COLUMNS = ["Open", "High", "Low", "Close", "Volume"]
 
 # Default location for CSV-backed data, resolved relative to repo root.
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
+
+# Hosts each live source needs to reach. Used by the connectivity preflight
+# and to produce actionable allowlist guidance.
+LIVE_HOSTS = {
+    "yfinance": ["query1.finance.yahoo.com", "query2.finance.yahoo.com"],
+    "stooq": ["stooq.com"],
+}
+
+
+class DataSourceUnavailable(RuntimeError):
+    """Raised when a live source cannot reach its data host.
+
+    Typically an outbound-allowlist block (HTTP 403) in a sandboxed
+    environment, or a plain network outage.
+    """
 
 
 class DataSource(ABC):
@@ -53,29 +80,125 @@ class DataSource(ABC):
         out = df[OHLCV_COLUMNS].copy()
         out.index = pd.to_datetime(out.index)
         out.index.name = "Date"
-        return out.dropna(how="all")
+        return out.dropna(how="all").sort_index()
+
+
+def _blocked_message(source: str, detail: str) -> str:
+    hosts = ", ".join(LIVE_HOSTS.get(source, [])) or "the data host"
+    return (
+        f"Live source '{source}' could not reach {hosts} ({detail}).\n"
+        f"This is usually an outbound-allowlist block in a sandboxed "
+        f"environment. To fix: allowlist {hosts} on the environment's "
+        f"network policy, run where the host is reachable (e.g. your laptop), "
+        f"or use the offline CSV source.\n"
+        f"Docs: https://code.claude.com/docs/en/claude-code-on-the-web"
+    )
+
+
+def check_connectivity(source: str, timeout: float = 8.0) -> tuple[bool, str]:
+    """Preflight: can ``source``'s host(s) be reached?
+
+    Returns (ok, message). Does not fetch real data -- just probes the host.
+    """
+    hosts = LIVE_HOSTS.get(source.lower())
+    if not hosts:
+        return True, f"'{source}' needs no network (offline source)."
+    last_err = "unknown error"
+    for host in hosts:
+        try:
+            req = Request(f"https://{host}/", headers={"User-Agent": "stockval/0.1"})
+            with urlopen(req, timeout=timeout) as resp:  # noqa: S310 - fixed https host
+                if resp.status < 500:
+                    return True, f"{host} reachable (HTTP {resp.status})."
+                last_err = f"HTTP {resp.status}"
+        except HTTPError as exc:
+            # A 4xx other than 403 still means we reached the host.
+            if exc.code == 403:
+                last_err = "HTTP 403 (host not in allowlist?)"
+                continue
+            return True, f"{host} reachable (HTTP {exc.code})."
+        except (URLError, OSError) as exc:
+            last_err = str(getattr(exc, "reason", exc))
+    return False, _blocked_message(source, last_err)
 
 
 class YFinanceSource(DataSource):
     """Live OHLCV from Yahoo Finance via the yfinance package."""
+
+    name = "yfinance"
 
     def get_history(
         self, ticker: str, period: str = "6mo", interval: str = "1d"
     ) -> pd.DataFrame:
         import yfinance as yf
 
-        df = yf.download(
-            ticker,
-            period=period,
-            interval=interval,
-            progress=False,
-            auto_adjust=True,
-        )
+        try:
+            df = yf.download(
+                ticker,
+                period=period,
+                interval=interval,
+                progress=False,
+                auto_adjust=True,
+                threads=False,
+            )
+        except Exception as exc:  # noqa: BLE001 - normalize to our error type
+            raise DataSourceUnavailable(_blocked_message(self.name, str(exc))) from exc
+
+        # yfinance swallows network errors and returns an empty frame, so an
+        # empty result here most often means the host was blocked.
+        if df is None or len(df) == 0:
+            ok, msg = check_connectivity(self.name)
+            if not ok:
+                raise DataSourceUnavailable(msg)
+            raise ValueError(
+                f"No data returned for '{ticker}'. Check the ticker symbol "
+                f"and that the period/interval are valid."
+            )
+        return self._normalize(df)
+
+
+class StooqSource(DataSource):
+    """Live OHLCV from Stooq (stooq.com) -- no API key required.
+
+    Stooq serves a daily CSV per symbol. US tickers use the ``.us`` suffix
+    (added automatically when the symbol has no market suffix).
+    """
+
+    name = "stooq"
+    BASE = "https://stooq.com/q/d/l/"
+
+    def get_history(
+        self, ticker: str, period: str = "6mo", interval: str = "1d"
+    ) -> pd.DataFrame:
+        symbol = ticker.lower()
+        if "." not in symbol:
+            symbol += ".us"
+        url = f"{self.BASE}?s={symbol}&i=d"
+        try:
+            req = Request(url, headers={"User-Agent": "stockval/0.1"})
+            with urlopen(req, timeout=15) as resp:  # noqa: S310 - fixed https host
+                df = pd.read_csv(resp)
+        except HTTPError as exc:
+            detail = "HTTP 403 (host not in allowlist?)" if exc.code == 403 else f"HTTP {exc.code}"
+            raise DataSourceUnavailable(_blocked_message(self.name, detail)) from exc
+        except (URLError, OSError) as exc:
+            raise DataSourceUnavailable(
+                _blocked_message(self.name, str(getattr(exc, "reason", exc)))
+            ) from exc
+
+        if df.empty or "Date" not in df.columns:
+            raise ValueError(
+                f"Stooq returned no usable data for '{ticker}'. "
+                f"Check the symbol (US tickers look like 'AAPL')."
+            )
+        df = df.set_index("Date")
         return self._normalize(df)
 
 
 class CSVSource(DataSource):
     """OHLCV from local CSV files (``data/<TICKER>.csv``)."""
+
+    name = "csv"
 
     def __init__(self, data_dir: str = DATA_DIR):
         self.data_dir = data_dir
@@ -101,11 +224,43 @@ class CSVSource(DataSource):
         )
 
 
+_SOURCES = {
+    "yfinance": YFinanceSource,
+    "yahoo": YFinanceSource,
+    "stooq": StooqSource,
+    "csv": CSVSource,
+    "local": CSVSource,
+    "file": CSVSource,
+}
+
+
 def get_source(name: str = "csv") -> DataSource:
-    """Factory: return a DataSource by name ("yfinance" or "csv")."""
-    name = (name or "").lower()
-    if name in ("yfinance", "yahoo", "live"):
-        return YFinanceSource()
-    if name in ("csv", "local", "file"):
-        return CSVSource()
-    raise ValueError(f"Unknown data source: {name!r}. Use 'yfinance' or 'csv'.")
+    """Factory: return a DataSource by name ("yfinance", "stooq" or "csv")."""
+    cls = _SOURCES.get((name or "").lower())
+    if cls is None:
+        raise ValueError(
+            f"Unknown data source: {name!r}. Use 'yfinance', 'stooq' or 'csv'."
+        )
+    return cls()
+
+
+def get_live_with_fallback(
+    ticker: str,
+    providers: tuple[str, ...] = ("yfinance", "stooq"),
+    period: str = "6mo",
+    interval: str = "1d",
+) -> tuple[pd.DataFrame, str]:
+    """Try each live provider in order; return (data, provider_used).
+
+    Raises DataSourceUnavailable only if *every* provider is unreachable.
+    """
+    errors = []
+    for prov in providers:
+        try:
+            df = get_source(prov).get_history(ticker, period=period, interval=interval)
+            return df, prov
+        except DataSourceUnavailable as exc:
+            errors.append(f"{prov}: {exc}")
+    raise DataSourceUnavailable(
+        "All live providers were unreachable.\n\n" + "\n\n".join(errors)
+    )

@@ -5,7 +5,7 @@ Run with:
 
 Data source is selectable in the sidebar:
 - "Local CSV (offline)" works everywhere, including sandboxed environments.
-- "Live (yfinance)" works where the network policy allows Yahoo Finance.
+- "Live (auto)" tries Yahoo then Stooq, wherever a finance host is reachable.
 """
 
 from __future__ import annotations
@@ -14,9 +14,25 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
-from stockval.datasource import CSVSource, get_source
+from stockval.datasource import (
+    CSVSource,
+    DataSourceUnavailable,
+    check_connectivity,
+    get_live_with_fallback,
+    get_source,
+)
 from stockval.indicators import add_indicators
 from stockval.valuation import evaluate
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def load_csv(ticker: str):
+    return get_source("csv").get_history(ticker)
+
+
+@st.cache_data(ttl=900, show_spinner="Fetching live data…")
+def load_live(ticker: str, period: str):
+    return get_live_with_fallback(ticker, period=period)  # (df, provider)
 
 st.set_page_config(page_title="Technical Stock Valuation", layout="wide")
 st.title("📈 Technical Stock Valuation")
@@ -27,31 +43,48 @@ with st.sidebar:
     st.header("Settings")
     source_label = st.radio(
         "Data source",
-        ["Local CSV (offline)", "Live (yfinance)"],
-        help="Yahoo Finance may be blocked by your environment's network policy.",
+        ["Live (auto)", "Local CSV (offline)"],
+        help="Live tries Yahoo then Stooq; it may be blocked by your "
+        "environment's network policy, in which case use CSV.",
     )
-    source_name = "csv" if source_label.startswith("Local") else "yfinance"
+    live = source_label.startswith("Live")
 
-    if source_name == "csv":
+    if live:
+        ticker = st.text_input("Ticker", value="AAPL").upper().strip()
+        period = st.selectbox("Period", ["3mo", "6mo", "1y", "2y"], index=2)
+        ok, msg = check_connectivity("yfinance")
+        ok2, _ = check_connectivity("stooq")
+        if ok or ok2:
+            st.success("Live data host reachable ✓")
+        else:
+            st.warning("No live finance host reachable from here — see error below.")
+    else:
         available = CSVSource().available_tickers()
         ticker = st.selectbox("Ticker", available or ["(no CSVs found)"])
         period = "max"
-    else:
-        ticker = st.text_input("Ticker", value="AAPL").upper().strip()
-        period = st.selectbox("Period", ["3mo", "6mo", "1y", "2y"], index=2)
 
     rsi_period = st.slider("RSI period", 5, 30, 14)
     k_period = st.slider("Stochastic %K period", 5, 30, 14)
     d_period = st.slider("Stochastic %D period", 2, 10, 3)
 
 # ---- Load data --------------------------------------------------------------
+provider_used = "csv"
 try:
-    source = get_source(source_name)
-    raw = source.get_history(ticker, period=period)
+    if live:
+        raw, provider_used = load_live(ticker, period)
+    else:
+        raw = load_csv(ticker)
     df = add_indicators(raw, rsi_period=rsi_period, k_period=k_period, d_period=d_period)
-except Exception as exc:  # noqa: BLE001 - surface any data error to the user
+except DataSourceUnavailable as exc:
+    st.error("Live data is unavailable in this environment.")
+    st.code(str(exc))
+    st.info("Switch to **Local CSV (offline)** in the sidebar to keep working.")
+    st.stop()
+except Exception as exc:  # noqa: BLE001 - surface any other data error
     st.error(f"Could not load data for '{ticker}': {exc}")
     st.stop()
+
+st.caption(f"Data source: **{provider_used}** · {len(df)} bars")
 
 # ---- Valuation headline -----------------------------------------------------
 val = evaluate(df)
