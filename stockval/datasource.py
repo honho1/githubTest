@@ -42,6 +42,8 @@ DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
 LIVE_HOSTS = {
     "yfinance": ["query1.finance.yahoo.com", "query2.finance.yahoo.com"],
     "stooq": ["stooq.com"],
+    "alphavantage": ["www.alphavantage.co"],
+    "tiingo": ["api.tiingo.com"],
 }
 
 
@@ -195,6 +197,119 @@ class StooqSource(DataSource):
         return self._normalize(df)
 
 
+class AlphaVantageSource(DataSource):
+    """Live OHLCV from Alpha Vantage. Requires a free API key.
+
+    Set the key via the ALPHAVANTAGE_API_KEY env var (or pass api_key=...).
+    Get one at https://www.alphavantage.co/support/#api-key
+    """
+
+    name = "alphavantage"
+    BASE = "https://www.alphavantage.co/query"
+
+    def __init__(self, api_key: str | None = None):
+        self.api_key = api_key or os.environ.get("ALPHAVANTAGE_API_KEY")
+
+    def get_history(
+        self, ticker: str, period: str = "6mo", interval: str = "1d"
+    ) -> pd.DataFrame:
+        if not self.api_key:
+            raise ValueError(
+                "Alpha Vantage needs an API key. Set ALPHAVANTAGE_API_KEY or "
+                "pass api_key=... (free key: alphavantage.co/support/#api-key)."
+            )
+        outputsize = "full" if period in ("2y", "5y", "10y", "max") else "compact"
+        url = (
+            f"{self.BASE}?function=TIME_SERIES_DAILY&symbol={ticker.upper()}"
+            f"&outputsize={outputsize}&datatype=csv&apikey={self.api_key}"
+        )
+        try:
+            req = Request(url, headers={"User-Agent": "stockval/0.1"})
+            with urlopen(req, timeout=20) as resp:  # noqa: S310 - fixed https host
+                df = pd.read_csv(resp)
+        except HTTPError as exc:
+            detail = "HTTP 403 (host not in allowlist?)" if exc.code == 403 else f"HTTP {exc.code}"
+            raise DataSourceUnavailable(_blocked_message(self.name, detail)) from exc
+        except (URLError, OSError) as exc:
+            raise DataSourceUnavailable(
+                _blocked_message(self.name, str(getattr(exc, "reason", exc)))
+            ) from exc
+
+        # CSV cols: timestamp,open,high,low,close,volume -- or a JSON-ish error note.
+        if "timestamp" not in df.columns:
+            raise ValueError(
+                f"Alpha Vantage returned no data for '{ticker}' "
+                f"(rate limit or bad symbol). Response: {df.head(1).to_dict()}"
+            )
+        df = df.rename(
+            columns={
+                "timestamp": "Date",
+                "open": "Open",
+                "high": "High",
+                "low": "Low",
+                "close": "Close",
+                "volume": "Volume",
+            }
+        ).set_index("Date")
+        return self._normalize(df)
+
+
+class TiingoSource(DataSource):
+    """Live OHLCV from Tiingo. Requires a free API token.
+
+    Set the token via the TIINGO_API_KEY env var (or pass api_key=...).
+    Get one at https://www.tiingo.com/
+    """
+
+    name = "tiingo"
+    BASE = "https://api.tiingo.com/tiingo/daily"
+
+    def __init__(self, api_key: str | None = None):
+        self.api_key = api_key or os.environ.get("TIINGO_API_KEY")
+
+    def get_history(
+        self, ticker: str, period: str = "6mo", interval: str = "1d"
+    ) -> pd.DataFrame:
+        if not self.api_key:
+            raise ValueError(
+                "Tiingo needs an API token. Set TIINGO_API_KEY or pass "
+                "api_key=... (free token at tiingo.com)."
+            )
+        years = {"3mo": 1, "6mo": 1, "1y": 2, "2y": 3}.get(period, 5)
+        start = (pd.Timestamp.today() - pd.DateOffset(years=years)).date()
+        url = (
+            f"{self.BASE}/{ticker.lower()}/prices"
+            f"?startDate={start}&format=csv&token={self.api_key}"
+        )
+        try:
+            req = Request(url, headers={"User-Agent": "stockval/0.1"})
+            with urlopen(req, timeout=20) as resp:  # noqa: S310 - fixed https host
+                df = pd.read_csv(resp)
+        except HTTPError as exc:
+            detail = "HTTP 403 (host not in allowlist or bad token?)" if exc.code == 403 else f"HTTP {exc.code}"
+            raise DataSourceUnavailable(_blocked_message(self.name, detail)) from exc
+        except (URLError, OSError) as exc:
+            raise DataSourceUnavailable(
+                _blocked_message(self.name, str(getattr(exc, "reason", exc)))
+            ) from exc
+
+        if "date" not in df.columns:
+            raise ValueError(f"Tiingo returned no usable data for '{ticker}'.")
+        df = df.rename(
+            columns={
+                "date": "Date",
+                "open": "Open",
+                "high": "High",
+                "low": "Low",
+                "close": "Close",
+                "volume": "Volume",
+            }
+        )
+        df["Date"] = pd.to_datetime(df["Date"]).dt.tz_localize(None)
+        df = df.set_index("Date")
+        return self._normalize(df)
+
+
 class CSVSource(DataSource):
     """OHLCV from local CSV files (``data/<TICKER>.csv``)."""
 
@@ -228,18 +343,46 @@ _SOURCES = {
     "yfinance": YFinanceSource,
     "yahoo": YFinanceSource,
     "stooq": StooqSource,
+    "alphavantage": AlphaVantageSource,
+    "av": AlphaVantageSource,
+    "tiingo": TiingoSource,
     "csv": CSVSource,
     "local": CSVSource,
     "file": CSVSource,
 }
 
 
+def register_source(name: str, cls: type[DataSource]) -> None:
+    """Register a custom DataSource so get_source("<name>") returns it.
+
+    Example -- connect any provider in a few lines::
+
+        from stockval.datasource import DataSource, register_source
+
+        class MyBroker(DataSource):
+            name = "mybroker"
+            def get_history(self, ticker, period="6mo", interval="1d"):
+                df = ...                      # fetch however you like
+                return self._normalize(df)    # -> canonical OHLCV
+
+        register_source("mybroker", MyBroker)
+    """
+    if not issubclass(cls, DataSource):
+        raise TypeError("cls must subclass DataSource")
+    _SOURCES[name.lower()] = cls
+
+
+def list_sources() -> list[str]:
+    """Names accepted by get_source()."""
+    return sorted(_SOURCES)
+
+
 def get_source(name: str = "csv") -> DataSource:
-    """Factory: return a DataSource by name ("yfinance", "stooq" or "csv")."""
+    """Factory: return a DataSource by name (see list_sources())."""
     cls = _SOURCES.get((name or "").lower())
     if cls is None:
         raise ValueError(
-            f"Unknown data source: {name!r}. Use 'yfinance', 'stooq' or 'csv'."
+            f"Unknown data source: {name!r}. Available: {', '.join(list_sources())}."
         )
     return cls()
 

@@ -22,6 +22,7 @@ from stockval.datasource import (
     get_source,
 )
 from stockval.indicators import add_indicators
+from stockval.trend import add_trend
 from stockval.valuation import evaluate
 
 
@@ -36,7 +37,8 @@ def load_live(ticker: str, period: str):
 
 st.set_page_config(page_title="Technical Stock Valuation", layout="wide")
 st.title("📈 Technical Stock Valuation")
-st.caption("Momentum (RSI + Stochastic) with a composite buy/hold/sell signal.")
+st.caption("Momentum (RSI, Stochastic) + trend (MACD, moving averages) with a "
+           "composite buy/hold/sell signal.")
 
 # ---- Sidebar controls -------------------------------------------------------
 with st.sidebar:
@@ -66,6 +68,9 @@ with st.sidebar:
     rsi_period = st.slider("RSI period", 5, 30, 14)
     k_period = st.slider("Stochastic %K period", 5, 30, 14)
     d_period = st.slider("Stochastic %D period", 2, 10, 3)
+    st.divider()
+    fast_ma = st.slider("Fast SMA (trend)", 10, 100, 50)
+    slow_ma = st.slider("Slow SMA (trend)", 50, 250, 200)
 
 # ---- Load data --------------------------------------------------------------
 provider_used = "csv"
@@ -75,6 +80,7 @@ try:
     else:
         raw = load_csv(ticker)
     df = add_indicators(raw, rsi_period=rsi_period, k_period=k_period, d_period=d_period)
+    df = add_trend(df, fast_ma=fast_ma, slow_ma=slow_ma)
 except DataSourceUnavailable as exc:
     st.error("Live data is unavailable in this environment.")
     st.code(str(exc))
@@ -102,14 +108,15 @@ with st.expander("Why this signal?", expanded=True):
 
 # ---- Price chart ------------------------------------------------------------
 fig = make_subplots(
-    rows=3,
+    rows=4,
     cols=1,
     shared_xaxes=True,
-    row_heights=[0.5, 0.25, 0.25],
-    vertical_spacing=0.04,
-    subplot_titles=("Price", "RSI", "Stochastic"),
+    row_heights=[0.42, 0.20, 0.19, 0.19],
+    vertical_spacing=0.035,
+    subplot_titles=("Price + Moving Averages", "MACD", "RSI", "Stochastic"),
 )
 
+# Row 1: candlesticks with SMA/EMA trend overlays.
 fig.add_trace(
     go.Candlestick(
         x=df.index,
@@ -122,17 +129,34 @@ fig.add_trace(
     row=1,
     col=1,
 )
+fig.add_trace(go.Scatter(x=df.index, y=df["SMA_fast"], name=f"SMA{fast_ma}",
+                         line=dict(color="#1f77b4", width=1)), row=1, col=1)
+fig.add_trace(go.Scatter(x=df.index, y=df["SMA_slow"], name=f"SMA{slow_ma}",
+                         line=dict(color="#d62728", width=1)), row=1, col=1)
+fig.add_trace(go.Scatter(x=df.index, y=df["EMA"], name="EMA20",
+                         line=dict(color="#ff7f0e", width=1, dash="dot")), row=1, col=1)
 
-fig.add_trace(go.Scatter(x=df.index, y=df["RSI"], name="RSI"), row=2, col=1)
-fig.add_hline(y=70, line_dash="dash", line_color="red", row=2, col=1)
-fig.add_hline(y=30, line_dash="dash", line_color="green", row=2, col=1)
+# Row 2: MACD line, signal, and histogram.
+fig.add_trace(go.Bar(x=df.index, y=df["MACD_Hist"], name="Hist",
+                     marker_color="#9aa0a6"), row=2, col=1)
+fig.add_trace(go.Scatter(x=df.index, y=df["MACD"], name="MACD",
+                         line=dict(color="#1f77b4")), row=2, col=1)
+fig.add_trace(go.Scatter(x=df.index, y=df["MACD_Signal"], name="Signal",
+                         line=dict(color="#ff7f0e")), row=2, col=1)
 
-fig.add_trace(go.Scatter(x=df.index, y=df["%K"], name="%K"), row=3, col=1)
-fig.add_trace(go.Scatter(x=df.index, y=df["%D"], name="%D"), row=3, col=1)
-fig.add_hline(y=80, line_dash="dash", line_color="red", row=3, col=1)
-fig.add_hline(y=20, line_dash="dash", line_color="green", row=3, col=1)
+# Row 3: RSI.
+fig.add_trace(go.Scatter(x=df.index, y=df["RSI"], name="RSI",
+                         line=dict(color="#7b3ff2")), row=3, col=1)
+fig.add_hline(y=70, line_dash="dash", line_color="red", row=3, col=1)
+fig.add_hline(y=30, line_dash="dash", line_color="green", row=3, col=1)
 
-fig.update_layout(height=750, xaxis_rangeslider_visible=False, showlegend=True)
+# Row 4: Stochastic.
+fig.add_trace(go.Scatter(x=df.index, y=df["%K"], name="%K"), row=4, col=1)
+fig.add_trace(go.Scatter(x=df.index, y=df["%D"], name="%D"), row=4, col=1)
+fig.add_hline(y=80, line_dash="dash", line_color="red", row=4, col=1)
+fig.add_hline(y=20, line_dash="dash", line_color="green", row=4, col=1)
+
+fig.update_layout(height=900, xaxis_rangeslider_visible=False, showlegend=True)
 st.plotly_chart(fig, use_container_width=True)
 
 with st.expander("Raw data (last 20 rows)"):
